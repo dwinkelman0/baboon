@@ -39,7 +39,14 @@ final case class RawCapture(
   name: String,
   rootType: RawTypeRef,
   path: List[RawCaptureStep],
-)
+) {
+
+  /** Backward-compatible view: the first star step, if any. */
+  def star: Option[RawStarCapture] = path.collectFirst { case RawCaptureStep.Star(s) => s }
+
+  /** Backward-compatible view: all plain locator segments in order. */
+  def locator: List[RawLocatorSeg] = path.collect { case RawCaptureStep.Single(seg) => seg }
+}
 
 final case class RawFnParam(name: String, tpe: RawTypeRef)
 
