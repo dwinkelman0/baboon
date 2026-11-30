@@ -102,6 +102,7 @@ class DiagnosticsProvider(positionConverter: PositionConverter) {
       case NamSeqeNotFound(names, _, meta)            => (Some(meta), s"Names not found: ${names.map(_.name).mkString(".")}")
       case CircularAlias(name, meta)                  => (Some(meta), s"Circular type alias: ${name.name}")
       case DuplicatedTypes(dupes, meta)               => (Some(meta), s"Duplicate types: ${dupes.map(_.name.name).mkString(", ")}")
+      case DuplicateSpecial(kind, pkg, metas)          => (metas.headOption, s"Duplicate #$kind special in package $pkg: at most one #$kind is allowed per package")
       case WrongParent(id, parent, meta)              => (Some(meta), s"Wrong parent for ${id.name.name}: ${parent.name.name}")
       case MissingContractFields(id, fields, meta)    => (Some(meta), s"Missing contract fields in ${id.name.name}: ${fields.map(_.name.name).mkString(", ")}")
       case DuplicatedAdtBranches(id, branch, sources, meta) =>
@@ -227,6 +228,22 @@ class DiagnosticsProvider(positionConverter: PositionConverter) {
               case (f, t) => s"${f.name.name} → ${t.name.name}"
             }.mkString(", ")}",
         )
+      case DefaultTypeMismatch(field, expected, got, meta) =>
+        (Some(meta), s"default for field '${field.name.name}' has type mismatch: expected $expected, got $got")
+      case DefaultOutOfRange(field, value, meta) =>
+        (Some(meta), s"default for field '${field.name.name}' is out of range: $value")
+      case DefaultNullOnRequired(field, meta) =>
+        (Some(meta), s"default for required field '${field.name.name}' cannot be null")
+      case DefaultNotLeaf(field, got, meta) =>
+        (Some(meta), s"default for field '${field.name.name}' must be a leaf value, got $got")
+      case DefaultOnNonData(owner, fields, meta) =>
+        (Some(meta), s"defaults are not allowed on non-data type ${owner.id.name.name}: ${fields.map(_.name.name).mkString(", ")}")
+      case ConflictingDefaults(owner, fieldName, defaults, meta) =>
+        (Some(meta), s"conflicting defaults for field '${fieldName.name}' in ${owner.name.name}: ${defaults.mkString(", ")}")
+      case DefaultFnNotSupported(field, meta) =>
+        (Some(meta), s"default function is not supported for field '${field.name.name}'")
+      case FnNotSupported(owner, feature, meta) =>
+        (Some(meta), s"function syntax is not supported for $feature in ${owner.name.name}")
       case LockedVersionModified(pkg, version) =>
         (None, s"Locked version modified: $pkg@$version")
       case MissingTypeDef(domain, missing) =>

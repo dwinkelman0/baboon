@@ -1,7 +1,7 @@
 package io.septimalmind.baboon.typer
 
 import io.septimalmind.baboon.parser.model.*
-import io.septimalmind.baboon.parser.model.issues.{BaboonIssue, TyperIssue}
+import io.septimalmind.baboon.parser.model.issues.{BaboonIssue, TyperIssue, VerificationIssue}
 import io.septimalmind.baboon.typer.model.*
 import io.septimalmind.baboon.typer.model.Scope.NestedScope
 import io.septimalmind.baboon.typer.model.TypeRef.AnyVariant
@@ -53,6 +53,135 @@ class BaboonTranslator[F[+_, +_]: Error2](
     }
   }
 
+  /** Order-independent shell for fn assembly.
+    *
+    * The driver translates DTOs in hard-dep toposort order, which is arbitrary
+    * for types related only through field refs or fn bodies (e.g. a table DTO
+    * translated before its point DTO). `fnSchemaFor` reads the translator's
+    * `defined` map, so without shells any fn mentioning a not-yet-translated
+    * sibling type fails with a spurious "unknown type"/"no fields on" error.
+    *
+    * A shell carries real (name, converted type) field pairs plus
+    * signature-only `computed`/`normalize`/`migrate`/`default-Fn` placeholders
+    * (real params + expected type, dummy body). Shells are used ONLY for fn
+    * pipeline resolution (`dtoFields`, user-method signatures); they are
+    * always overwritten by the full translation before `out` is built, and
+    * shell bodies are never lowered. The driver pre-computes shells for the
+    * whole domain and merges them under the accumulated translations
+    * (`shells ++ acc`, so full translations win).
+    *
+    * Covers DTO/Identifier/Contract (field paths + user methods) and Enum
+    * (presence for type positions). ADTs/services/namespaces/aliases are
+    * skipped: ADT members are hard-dep ordered already, services have no
+    * fn-callable fields.
+    */
+  def shellMember(): F[NEList[BaboonIssue], List[DomainMember.User]] = {
+    val rawDefn = defn.defn
+    for {
+      id <- scopeSupport.resolveUserTypeId(rawDefn.defn.name, defn, pkg, rawDefn.defn.meta)
+      out <- rawDefn.defn match {
+        case d: RawDto =>
+          shellDto(id, rawDefn.gcRoot || d.special.isDefined, d, d.derived, d.meta) { case (i, fs, refs) => Typedef.Dto(i, fs, refs, special = d.special.map(Typedef.SpecialKind.fromRaw)) }
+        case d: RawIdentifier =>
+          shellDto(id, rawDefn.gcRoot || d.special.isDefined, d, d.derived, d.meta) { case (i, fs, refs) => Typedef.Dto(i, fs, refs, isIdentifier = true, special = d.special.map(Typedef.SpecialKind.fromRaw)) }
+        case d: RawContract =>
+          shellDto(id, rawDefn.gcRoot, d, Set.empty[RawMemberMeta], d.meta) { case (i, fs, refs) => Typedef.Contract(i, fs, refs) }
+        case e: RawEnum =>
+          converEnum(id, rawDefn.gcRoot || e.special.isDefined, e).map(e => List(e))
+        case _ =>
+          F.pure(List.empty)
+      }
+    } yield out
+  }
+
+  private def shellDto(
+    id: TypeId.User,
+    isRoot: Boolean,
+    dto: RawDtoid,
+    derived: Set[RawMemberMeta],
+    meta: RawNodeMeta,
+  )(
+    produce: (TypeId.User, List[Field], List[TypeId.User]) => Typedef.User
+  ): F[NEList[BaboonIssue], List[DomainMember.User]] = {
+    F.traverseAccumErrors(dto.members.collect {
+      case f: RawDtoMember.FieldDef            => (f.field, f.meta, Option.empty[RawDtoMember.FnProperty])
+      case p: RawDtoMember.FnProperty          => (p.field, p.meta, Some(p))
+      case f: RawDtoMember.TemplateArmFieldDef => (f.field, f.meta, Option.empty[RawDtoMember.FnProperty])
+    }.toList) { case (rawField, m, prop) =>
+      for {
+        tpe <- convertTpe(rawField.tpe, m)
+        fdefault <- rawField.default match {
+          case Some(RawDefaultValue.Fn(fn)) => shellPlaceholderFn(fn, tpe, m, id, FnRole.Default).map(d => Some(FieldDefault.Fn(d): FieldDefault))
+          case _                            => F.pure(None)
+        }
+        normalize <- rawField.normalize match {
+          case Some(fn) => shellPlaceholderFn(fn, tpe, m, id, FnRole.Normalize).map(Some(_))
+          case None     => F.pure(None)
+        }
+        migrate <- rawField.migrate match {
+          case Some(mig) => shellPlaceholderFn(mig.fn, tpe, m, id, FnRole.Migrate).map(fn => Some(TypedMigrate(fn)))
+          case None      => F.pure(None)
+        }
+        computed <- prop match {
+          case Some(p) =>
+            p.field.default match {
+              case Some(RawDefaultValue.Fn(fn)) => shellPlaceholderFn(fn, tpe, p.meta, id, FnRole.Computed).map(Some(_))
+              case _                            => F.pure(None)
+            }
+          case None => F.pure(None)
+        }
+      } yield Field(
+        FieldName(rawField.name.name),
+        tpe,
+        rawField.prevName.map(pn => FieldName(pn.name)),
+        Docs.empty,
+        fdefault,
+        normalize,
+        migrate,
+        computed = computed,
+      )
+    }.map(fs => List(DomainMember.User(isRoot, produce(id, fs.toList, Nil), derived, meta)))
+  }
+
+  /** Signature-only placeholder `TypedFn`: real params + expected type so user-method
+    * resolution (`checkUserCall`) works for not-yet-translated types; the body is a
+    * dummy zero literal that is never lowered (shells are always overwritten by the
+    * full translation before `out` is built).
+    */
+  private def shellPlaceholderFn(
+    fn: RawFn,
+    expected: TypeRef,
+    meta: RawNodeMeta,
+    owner: TypeId.User,
+    role: FnRole,
+  ): F[NEList[BaboonIssue], model.TypedFn] = {
+    // Mirror of `FnPipeline.selfFor`: a bare `Self` param must NOT go through
+    // `convertTpe` (ScopeSupport has no `Self` binding and fails with
+    // UnexpectedNonBuiltin). `Computed`/`Migrate` self is the enclosing
+    // container (owner); `Default`/`Normalize` self is the field value.
+    F.traverseAccumErrors(fn.params.toList) { p =>
+      p.tpe match {
+        case RawTypeRef.Simple(n, _) if n.name == "Self" =>
+          val selfTpe = role match {
+            case FnRole.Computed | FnRole.Migrate   => TypeRef.Scalar(owner)
+            case FnRole.Default | FnRole.Normalize => expected
+          }
+          F.pure((p.name, selfTpe))
+        case other =>
+          convertTpe(other, meta).map(t => (p.name, t))
+      }
+    }.map { ps =>
+      val zero = expected match {
+        case TypeRef.Scalar(b) if b == TypeId.Builtins.bit => model.TypedLit.BoolLit(false)
+        case t if model.FnTypes.isFloat(t)                 => model.TypedLit.FloatLit(0.0)
+        case t if model.FnTypes.isInt(t)                   => model.TypedLit.IntLit(0)
+        case TypeRef.Scalar(b) if b == TypeId.Builtins.str => model.TypedLit.StrLit("")
+        case _                                             => model.TypedLit.IntLit(0)
+      }
+      model.TypedFn(None, model.TypedBody(Nil, model.TypedExpr.Lit(zero, expected), expected), expected, ps)
+    }
+  }
+
   private def convertMember(
     id: TypeId.User,
     defn: ExtendedRawDefn,
@@ -60,13 +189,13 @@ class BaboonTranslator[F[+_, +_]: Error2](
   ): F[NEList[BaboonIssue], List[DomainMember.User]] = {
     val root = defn.gcRoot
     defn.defn match {
-      case d: RawDto => convertDto(id, root, d) { case (id, finalFields, contractRefs) => Typedef.Dto(id, finalFields, contractRefs) }.map(d => List(d))
+      case d: RawDto => convertDto(id, root || d.special.isDefined, d) { case (id, finalFields, contractRefs) => Typedef.Dto(id, finalFields, contractRefs, special = d.special.map(Typedef.SpecialKind.fromRaw)) }.map(d => List(d))
       case d: RawIdentifier =>
-        convertDto(id, root, d) { case (id, finalFields, contractRefs) => Typedef.Dto(id, finalFields, contractRefs, isIdentifier = true) }.map(d => List(d))
-      case e: RawEnum     => converEnum(id, root, e).map(e => List(e))
-      case a: RawAdt      => convertAdt(id, root, a, thisScope).map(_.toList)
+        convertDto(id, root || d.special.isDefined, d) { case (id, finalFields, contractRefs) => Typedef.Dto(id, finalFields, contractRefs, isIdentifier = true, special = d.special.map(Typedef.SpecialKind.fromRaw)) }.map(d => List(d))
+      case e: RawEnum     => converEnum(id, root || e.special.isDefined, e).map(e => List(e))
+      case a: RawAdt      => convertAdt(id, root || a.special.isDefined, a, thisScope).map(_.toList)
       case f: RawForeign  => convertForeign(id, root, f).map(_.toList)
-      case c: RawContract => convertDto(id, root, c) { case (id, finalFields, contractRefs) => Typedef.Contract(id, finalFields, contractRefs) }.map(d => List(d))
+      case c: RawContract => convertDto(id, root || c.special.isDefined, c) { case (id, finalFields, contractRefs) => Typedef.Contract(id, finalFields, contractRefs) }.map(d => List(d))
 
       // namespace itself is not a typedef :3
       case _: RawNamespace => F.pure(List.empty)
@@ -146,13 +275,118 @@ class BaboonTranslator[F[+_, +_]: Error2](
         NEList.from(converted)
       }
     } yield {
-      DomainMember.User(isRoot, Typedef.Enum(id, nel), choice.derived, choice.meta)
+      DomainMember.User(isRoot, Typedef.Enum(id, nel, special = choice.special.map(Typedef.SpecialKind.fromRaw)), choice.derived, choice.meta)
+    }
+  }
+
+  /** Minimal Domain→FnSchema adapter for the fn pipeline (translator-local).
+    *
+    * Type lookup comes from the translator's existing `defined` map
+    * (no new global registry): every already-typed user typedef keyed by
+    * simple name, plus a stub for the DTO currently being converted (the
+    * current owner is not in `defined` yet; without the stub P4 slot
+    * resolution would fail with "unknown owner type"). Contract member
+    * fields ride along inside their owning DTO/Contract typedefs, so no
+    * separate contract-membership table is needed. ADT variant tables are
+    * inferred conservatively (single-field branch DTO => payload, else
+    * valueless) — `opt` matching is handled by the pipeline itself.
+    *
+    * The owner stub carries the FULL sibling field list
+    * (via `fnSchemaForAll`), not just the single field under conversion, so
+    * computed/default/normalize/migrate fns can read sibling fields through
+    * `self`. Previously only the current field was visible and any
+    * multi-field fn body failed resolution. Sibling entries are type-level
+    * only (no defaults); the merged stub dedupes by name preferring the
+    * current field.
+    */
+  private def fnSchemaFor(stub: Typedef): FnSchema = {
+    val fromDefined: Map[String, Typedef] = defined.values.collect {
+      case DomainMember.User(_, d: Typedef.Dto, _, _)      => d.id.name.name -> (d: Typedef)
+      case DomainMember.User(_, e: Typedef.Enum, _, _)     => e.id.name.name -> (e: Typedef)
+      case DomainMember.User(_, a: Typedef.Adt, _, _)      => a.id.name.name -> (a: Typedef)
+      case DomainMember.User(_, c: Typedef.Contract, _, _) => c.id.name.name -> (c: Typedef)
+    }.toMap
+    val adts: Map[String, List[FnAdtVariant]] = defined.values.collect {
+      case DomainMember.User(_, a: Typedef.Adt, _, _) => a
+    }.map { adt =>
+      adt.id.name.name -> adt.members.toList.map { m =>
+        val payload: Option[TypeRef] = defined.get(m).collect {
+          case DomainMember.User(_, d: Typedef.Dto, _, _) if d.fields.size == 1 => d.fields.head.tpe
+        }
+        FnAdtVariant(m.name.name, payload)
+      }
+    }.toMap
+    FnSchema(fromDefined + (stub.id.name.name -> stub), adts)
+  }
+
+  /** Full-field owner stub. `stub` is the field under
+    * conversion; `siblings` are pre-converted type-level fields of the same
+    * DTO (see `siblingStubs` in `convertDto`). */
+  private def fnSchemaForAll(owner: TypeId.User, stub: Field, siblings: Seq[Field]): FnSchema = {
+    val merged = stub +: siblings.filterNot(_.name == stub.name).toList
+    fnSchemaFor(Typedef.Dto(owner, merged, Nil))
+  }
+
+  /** Run one fn site through `FnPipeline.assemble` and project the IR node
+    * to the model-level `TypedFn`. Plain-string pipeline errors are mapped
+    * to `VerificationIssue.FnNotSupported` (owner + meta preserved so
+    * diagnostics keep their positions); no new issue types.
+    *
+    * `Self` is resolved role-dependently by the pipeline (P2): computed /
+    * migrate `Self` is the owner container, default / normalize `Self` is
+    * the field's own value. No translator-local rewrite.
+    */
+  private def assembleFn(
+    owner: TypeId.User,
+    fieldName: String,
+    role: FnRole,
+    rawFn: RawFn,
+    expectedRaw: RawTypeRef,
+    rawSources: List[String],
+    stubField: Field,
+    meta: RawNodeMeta,
+    label: String,
+    siblings: Seq[Field] = Nil,
+    ownerIsRoot: Boolean = false,
+    nodeCapture: Option[RawCapture] = None,
+  ): F[NEList[BaboonIssue], model.TypedFn] = {
+    val fn = rawFn
+    val schema = fnSchemaForAll(owner, stubField, siblings)
+    val sourcesR: Either[List[String], Set[SchemaPath]] =
+      rawSources.foldRight(Right(Nil): Either[List[String], List[SchemaPath]]) { (s, acc) =>
+        for {
+          tail <- acc
+          sp <- SchemaPath
+            .resolve(owner, s.split("\\.").toList.filter(_.nonEmpty), schema)
+            .left.map(e => List(e))
+        } yield sp :: tail
+      }.map(_.toSet)
+    sourcesR match {
+      case Left(es) =>
+        val issues = es.flatMap(e => BaboonIssue.of(VerificationIssue.FnNotSupported(owner, s"$label fn: $e", meta)).toList)
+        F.fail(NEList.unsafeFrom(issues))
+      case Right(sources) =>
+        val input = FnPipeline.FnSiteInputs(fn, owner.name.name, fieldName, role, expectedRaw, sources, schema, ownerIsRoot, nodeCapture)
+        FnPipeline.assemble(List(input)) match {
+          case Right(prog) =>
+            prog.fns.headOption match {
+              case Some((_, typed, _)) => F.pure(model.TypedFn(typed.capture, typed.body, typed.expected, typed.params))
+              case None =>
+                F.fail(BaboonIssue.of(VerificationIssue.FnNotSupported(owner, s"$label fn: pipeline returned no fns", meta)))
+            }
+          case Left(errs) =>
+            val issues = errs.flatMap(e => BaboonIssue.of(VerificationIssue.FnNotSupported(owner, s"$label fn: $e", meta)).toList)
+            F.fail(NEList.unsafeFrom(issues))
+        }
     }
   }
 
   private def dtoFieldToDefs(
+    owner: TypeId.User,
     field: RawField,
     meta: RawNodeMeta,
+    siblings: Seq[Field] = Nil,
+    ownerIsRoot: Boolean = false,
   ): F[NEList[BaboonIssue], Seq[Field]] = {
     for {
       name    <- F.pure(FieldName(field.name.name))
@@ -165,8 +399,55 @@ class BaboonTranslator[F[+_, +_]: Error2](
       // (spec §3.1, §3.3). Empty/whitespace-only bodies are silently
       // dropped inside `DocFormat.liftDocs` per spec §5.4.
       docs = DocFormat.liftDocs(meta.docs)
+      stubBase = Field(name, tpe, prevName, docs, None)
+      fdefault <- field.default match {
+        case Some(d) => convertDefault(owner, name, tpe, d, stubBase, meta, field.tpe, siblings, ownerIsRoot).map(Some(_))
+        case None    => F.pure(None)
+      }
+      normalize <- field.normalize match {
+        case Some(fn) => assembleFn(owner, name.name, FnRole.Normalize, fn, field.tpe, Nil, stubBase, meta, "normalize", siblings, ownerIsRoot).map(Some(_))
+        case None     => F.pure(None)
+      }
+      migrate <- field.migrate match {
+        case Some(m) => assembleFn(owner, name.name, FnRole.Migrate, m.fn, field.tpe, m.sources, stubBase, meta, "migrate", siblings, ownerIsRoot).map(fn => Some(TypedMigrate(fn)))
+        case None    => F.pure(None)
+      }
     } yield {
-      Seq(Field(name, tpe, prevName, docs))
+      Seq(Field(name, tpe, prevName, docs, fdefault, normalize, migrate))
+    }
+  }
+
+  private def convertDefault(
+    owner: TypeId.User,
+    fieldName: FieldName,
+    tpe: TypeRef,
+    raw: RawDefaultValue,
+    stub: Field,
+    meta: RawNodeMeta,
+    expectedRaw: RawTypeRef,
+    siblings: Seq[Field] = Nil,
+    ownerIsRoot: Boolean = false,
+  ): F[NEList[BaboonIssue], FieldDefault] = {
+    val targetType = tpe match {
+      case TypeRef.Scalar(b: TypeId.BuiltinScalar) => b
+      case _                                       => TypeId.Builtins.i32
+    }
+    raw match {
+      case RawDefaultValue.IntLit(value, r)    => F.pure(FieldDefault.IntVal(value, r, targetType))
+      case RawDefaultValue.FloatLit(value, r)  => F.pure(FieldDefault.FloatVal(value, r))
+      case RawDefaultValue.BoolLit(value)      => F.pure(FieldDefault.BoolVal(value))
+      case RawDefaultValue.StrLit(value)       => F.pure(FieldDefault.StrVal(value))
+      case RawDefaultValue.NullLit             => F.pure(FieldDefault.NullVal)
+      case RawDefaultValue.EnumRef(value)      => F.pure(FieldDefault.EnumVal(value))
+      case v: RawDefaultValue.SpecialFloat     =>
+        val kind = v match {
+          case RawDefaultValue.SpecialFloat.NaN    => FieldDefault.SpecialFloatKind.NaN
+          case RawDefaultValue.SpecialFloat.PosInf => FieldDefault.SpecialFloatKind.PosInf
+          case RawDefaultValue.SpecialFloat.NegInf => FieldDefault.SpecialFloatKind.NegInf
+        }
+        F.pure(FieldDefault.SpecialFloatVal(kind))
+      case RawDefaultValue.Fn(fn) =>
+        assembleFn(owner, fieldName.name, FnRole.Default, fn, expectedRaw, Nil, stub, meta, "default", siblings, ownerIsRoot).map(FieldDefault.Fn(_))
     }
   }
 
@@ -229,6 +510,23 @@ class BaboonTranslator[F[+_, +_]: Error2](
   )(produce: (TypeId.User, List[Field], List[TypeId.User]) => Typedef.User
   ): F[NEList[BaboonIssue], DomainMember.User] = {
     for {
+      // Type-level sibling stubs so fn bodies can resolve
+      // `self.<sibling>` during assembly (the owner is not in `defined` yet).
+      // Best-effort ordering note: a bad sibling *type* fails here before the
+      // main pass runs, so the error surfaces once from this pre-pass.
+      // Parent/contract/intersection members are out of scope: no fn bodies
+      // in this study read through them.
+      siblingStubs <- F.flatTraverseAccumErrors(dto.members.collect {
+        case f: RawDtoMember.FieldDef             => (f.field, f.meta)
+        case p: RawDtoMember.FnProperty           => (p.field, p.meta)
+        case f: RawDtoMember.TemplateArmFieldDef  => (f.field, f.meta)
+      }) { case (rawField, m) =>
+        for {
+          sname <- F.pure(FieldName(rawField.name.name))
+          _     <- SymbolNames.validFieldName(sname, m)
+          stpe  <- convertTpe(rawField.tpe, m)
+        } yield List(Field(sname, stpe, rawField.prevName.map(pn => FieldName(pn.name)), Docs.empty, None))
+      }
       converted <- F.flatTraverseAccumErrors(dto.members) {
         case p: RawDtoMember.ContractRef =>
           dto match {
@@ -239,13 +537,28 @@ class BaboonTranslator[F[+_, +_]: Error2](
               F.pure(List.empty)
           }
         case f: RawDtoMember.FieldDef =>
-          dtoFieldToDefs(f.field, f.meta)
+          dtoFieldToDefs(id, f.field, f.meta, siblingStubs, isRoot)
         case f: RawDtoMember.TemplateArmFieldDef =>
           // PR-33.9 [PR-33.3-D01]: typer-internal carrier produced by
           // `TemplateInstantiator.convertLoweredArm` (Plus arm) for fields originating from a
           // `+ Template[Args]` inline expansion. Field-level conversion is identical to
           // `FieldDef`; the variant tag only matters for the duplicate-name detection below.
-          dtoFieldToDefs(f.field, f.meta)
+          dtoFieldToDefs(id, f.field, f.meta, siblingStubs, isRoot)
+        case p: RawDtoMember.FnProperty =>
+          p.field.default match {
+            case Some(RawDefaultValue.Fn(fn)) =>
+              for {
+                fname <- F.pure(FieldName(p.field.name.name))
+                _     <- SymbolNames.validFieldName(fname, p.meta)
+                ftpe  <- convertTpe(p.field.tpe, p.meta)
+                prevName = p.field.prevName.map(pn => FieldName(pn.name))
+                docs     = DocFormat.liftDocs(p.meta.docs)
+                stub     = Field(fname, ftpe, prevName, docs, None)
+                typed <- assembleFn(id, fname.name, FnRole.Computed, fn, p.field.tpe, Nil, stub, p.meta, "computed", siblingStubs, isRoot)
+              } yield Seq(Field(fname, ftpe, prevName, docs, None, computed = Some(typed)))
+            case _ =>
+              dtoFieldToDefs(id, p.field, p.meta, siblingStubs, isRoot)
+          }
         case p: RawDtoMember.ParentDef =>
           // PR-33.2 (M33): when args.isDefined, the TemplateInstantiator pre-pass has already
           // spliced the substituted FieldDefs into the receiving DTO's member list (Approach M1).
@@ -257,7 +570,7 @@ class BaboonTranslator[F[+_, +_]: Error2](
       }
       removed <- F.flatTraverseAccumErrors(dto.members) {
         case f: RawDtoMember.UnfieldDef =>
-          dtoFieldToDefs(f.field, f.meta)
+          dtoFieldToDefs(id, f.field, f.meta, siblingStubs, isRoot)
         case p: RawDtoMember.UnparentDef =>
           // PR-33.2 (M33): when args.isDefined, the TemplateInstantiator pre-pass has already
           // converted each substituted FieldDef into an UnfieldDef and spliced them into the
@@ -281,7 +594,7 @@ class BaboonTranslator[F[+_, +_]: Error2](
           // Field equality matches the receiver's other-arm-produced fields exactly.
           // PR-33.2-D06: per-field meta is preserved on each FieldDef so diagnostics anchor at
           // the original template-body field declaration site (not at the `^` operator position).
-          F.flatTraverseAccumErrors(f.fields)(fd => dtoFieldToDefs(fd.field, fd.meta))
+          F.flatTraverseAccumErrors(f.fields)(fd => dtoFieldToDefs(id, fd.field, fd.meta, siblingStubs, isRoot))
         case _ =>
           F.pure(Seq.empty)
       }
@@ -368,6 +681,8 @@ class BaboonTranslator[F[+_, +_]: Error2](
           withoutRemoved.filter(f => intersectionSet.contains(f))
         }
 
+      mergedFields <- mergeFieldDefaults(id, finalFields, dto.meta)
+
       missingIrremovable = contractFields.distinct.diff(withoutRemoved.distinct)
       _ <- dto match {
         case _: RawDto | _: RawIdentifier =>
@@ -379,7 +694,7 @@ class BaboonTranslator[F[+_, +_]: Error2](
       }
 
       _ <- F.fromEither {
-        finalFields
+        mergedFields
           .map(m => (m.name.name.toLowerCase, m))
           .toUniqueMap(e => BaboonIssue.of(TyperIssue.NonUniqueFields(id, e, dto.meta)))
       }
@@ -393,10 +708,76 @@ class BaboonTranslator[F[+_, +_]: Error2](
 
       DomainMember.User(
         isRoot,
-        produce(id, finalFields, contractRefs),
+        produce(id, mergedFields, contractRefs),
         decls,
         dto.meta,
       )
+    }
+  }
+
+  private def mergeFieldDefaults(
+    id: TypeId.User,
+    fields: List[Field],
+    meta: RawNodeMeta,
+  ): F[NEList[BaboonIssue], List[Field]] = {
+    val order = fields.map(_.name.name.toLowerCase).distinct
+    val grouped = fields.groupBy(_.name.name.toLowerCase)
+
+    val merged = order.flatMap {
+      lcName =>
+        grouped.get(lcName).toList.flatMap {
+          group =>
+            val distinctTypes = group.map(_.tpe).distinct
+            if (distinctTypes.size > 1) {
+              // Same field name with different types cannot be merged. Preserve all
+              // entries so the downstream duplicate-name check can fire
+              // `NonUniqueFields` with the correct provenance.
+              group
+            } else {
+              val representative = group.head
+              val distinctDefaults = group.map(_.default).distinct
+              distinctDefaults match {
+                case List(None)        => List(representative.copy(default = None))
+                case List(Some(d))     => List(representative.copy(default = Some(d)))
+                case _                 =>
+                  val nonEmpty = distinctDefaults.collect { case Some(d) => d }.distinct
+                  if (nonEmpty.size == 1) {
+                    List(representative.copy(default = Some(nonEmpty.head)))
+                  } else {
+                    List.empty
+                  }
+              }
+            }
+        }
+    }
+
+    val conflicts = order.flatMap {
+      lcName =>
+        grouped.get(lcName).toList.flatMap {
+          group =>
+            val distinctTypes = group.map(_.tpe).distinct
+            if (distinctTypes.size > 1) {
+              List.empty
+            } else {
+              val distinctDefaults = group.map(_.default).distinct
+              val nonEmpty = distinctDefaults.collect { case Some(d) => d }.distinct
+              if (nonEmpty.size > 1) {
+                List((group.head.name, nonEmpty))
+              } else {
+                List.empty
+              }
+            }
+        }
+    }
+
+    if (conflicts.nonEmpty) {
+      val issues = conflicts.map {
+        case (name, defs) =>
+          BaboonIssue.of(VerificationIssue.ConflictingDefaults(id, name, defs, meta))
+      }
+      F.fail(NEList.unsafeFrom(issues.flatten))
+    } else {
+      F.pure(merged)
     }
   }
 
@@ -445,7 +826,7 @@ class BaboonTranslator[F[+_, +_]: Error2](
     } yield {
       NEList(
         DomainMember
-          .User(isRoot, Typedef.Adt(id, nel, contracts, fields), adt.derived, adt.meta)
+          .User(isRoot, Typedef.Adt(id, nel, contracts, fields, special = adt.special.map(Typedef.SpecialKind.fromRaw)), adt.derived, adt.meta)
       )
     }
   }

@@ -1860,6 +1860,7 @@ object BaboonJS {
       case NamSeqeNotFound(_, _, meta)                          => Some(meta.pos)
       case CircularAlias(_, meta)                               => Some(meta.pos)
       case DuplicatedTypes(_, meta)                             => Some(meta.pos)
+      case DuplicateSpecial(_, _, metas)                        => metas.headOption.map(_.pos)
       case WrongParent(_, _, meta)                              => Some(meta.pos)
       case MissingContractFields(_, _, meta)                    => Some(meta.pos)
       case DuplicatedAdtBranches(_, _, _, meta)                 => Some(meta.pos)
@@ -1926,6 +1927,14 @@ object BaboonJS {
       case IneligibleUserMapKey(_, _, _, meta)                  => Some(meta.pos)
       case MapKeyMissingDerivation(_, _, _, _, meta)            => Some(meta.pos)
       case DataTypeExpectedField(_, _, meta)                    => Some(meta.pos)
+      case DefaultTypeMismatch(_, _, _, meta)                   => Some(meta.pos)
+      case DefaultOutOfRange(_, _, meta)                        => Some(meta.pos)
+      case DefaultNullOnRequired(_, meta)                       => Some(meta.pos)
+      case DefaultNotLeaf(_, _, meta)                           => Some(meta.pos)
+      case DefaultOnNonData(_, _, meta)                         => Some(meta.pos)
+      case ConflictingDefaults(_, _, _, meta)                   => Some(meta.pos)
+      case DefaultFnNotSupported(_, meta)                       => Some(meta.pos)
+      case FnNotSupported(_, _, meta)                           => Some(meta.pos)
       case _: LockedVersionModified                             => None
       case _: MissingTypeDef                                    => None
       case _: ReferentialCyclesFound                            => None

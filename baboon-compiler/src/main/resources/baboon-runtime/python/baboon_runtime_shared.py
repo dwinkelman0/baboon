@@ -875,6 +875,63 @@ def domain_version(g: BaboonGenerated) -> BaboonDomainVersion:
     return BaboonDomainVersion(g.baboon_domain_identifier, g.baboon_domain_version)
 
 
+def assert_trace(cond, vars_dict=None, msg=None):
+    """Baboon fn `assert` runtime hook (cf. `@default(fn)` lowering).
+
+    Evaluates to True so lowered defaults can sequence it inside an expression
+    (``(assert_trace(...), value)[-1]``); raises AssertionError when `cond` is
+    falsy, attaching the traced variables and the message.
+
+    `vars_dict` carries one entry per participating path (e.g.
+    ``{'self.opsPerTask': -1}``); indexed paths arrive with the index already
+    resolved in the key (e.g. ``{'element[4]': -2}``). The message lists each
+    entry as ``path: value`` so failures name only the involved values.
+    """
+    if not cond:
+        if vars_dict:
+            detail = ", ".join(f"{k}: {v}" for k, v in vars_dict.items())
+        else:
+            detail = "{}"
+        raise AssertionError(msg or f"baboon fn assertion failed: {detail}")
+    return True
+
+
+def baboon_match_variant(value, cls):
+    """Baboon fn `match` runtime hook (cf. statement lowering in PyDefnTranslator).
+
+    True when `value` is of ADT branch type `cls`: either a live instance or the
+    single-key wrapped wire-dict form (``{"Branch": {...}}``) the ADT JSON codec emits.
+    """
+    if isinstance(value, cls):
+        return True
+    if isinstance(value, dict) and len(value) == 1:
+        tag = next(iter(value))
+        if tag == cls.__name__:
+            return True
+        ident = getattr(cls, "baboon_adt_type_identifier", None)
+        return tag == ident
+    return False
+
+
+def baboon_variant_value(value, cls):
+    """Baboon fn `match` runtime hook: extracts the bound payload of branch type `cls`.
+
+    Instances pass through; single-key wire dicts are validated into `cls` when they
+    carry a mapping payload, otherwise the raw payload is returned. Anything else is
+    a decoder failure (the guard above should have filtered it out).
+    """
+    if isinstance(value, cls):
+        return value
+    if isinstance(value, dict) and len(value) == 1:
+        inner = next(iter(value.values()))
+        if isinstance(inner, dict) and hasattr(cls, "model_validate"):
+            return cls.model_validate(inner)
+        return inner
+    raise BaboonCodecException.DecoderFailure(
+        f"baboon match: value {value!r} is not a {getattr(cls, '__name__', cls)}"
+    )
+
+
 def baboon_unmodified_since_version(g: BaboonGenerated) -> str:
     return g.baboon_same_in_versions[0]
 
