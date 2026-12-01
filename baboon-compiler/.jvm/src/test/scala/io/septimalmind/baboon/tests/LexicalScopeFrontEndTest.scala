@@ -6,7 +6,6 @@ import io.septimalmind.baboon.tests.BaboonTest.BaboonTestModule
 import io.septimalmind.baboon.typer.model.{BaboonFamily, Domain, DomainMember, TypeId, TypeRef, Typedef}
 import izumi.functional.bio.{Error2, F}
 import izumi.fundamentals.collections.nonempty.NEList
-import izumi.fundamentals.platform.resources.IzResources
 import izumi.reflect.TagKK
 
 import java.nio.file.Path
@@ -24,12 +23,7 @@ final class LexicalScopeFrontEndTest extends LexicalScopeFrontEndTestBase[Either
 abstract class LexicalScopeFrontEndTestBase[F[+_, +_]: Error2: TagKK: BaboonTestModule] extends BaboonTest[F] {
 
   private def resolveBaboonFile(resourcePath: String): List[Path] = {
-    val file = IzResources
-      .getPath(resourcePath)
-      .getOrElse(throw new AssertionError(s"resource not found: $resourcePath"))
-      .asInstanceOf[IzResources.LoadablePathReference]
-      .path
-    List(file)
+    List(TestResources.fixturePath(resourcePath))
   }
 
   private def runPipeline(loader: BaboonLoader[F], paths: List[Path]): F[Nothing, Either[NEList[BaboonIssue], BaboonFamily]] = {
