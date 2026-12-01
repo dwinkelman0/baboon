@@ -1,13 +1,12 @@
 load("@rules_scala//scala:scala.bzl", "scala_library", "scala_test")
 load("//tools/bazel:baboon.bzl", "baboon_codegen")
-load(":generated.bzl", "SC_GENERATED_LIB", "SC_GENERATED_TEST")
 
 package(default_visibility = ["//visibility:public"])
 
 # Baboon Scala codegen over the shared .baboon test corpus. Replaces the
 # mdl test-gen-regular-adt lane, which generated into a target/ copy of this stub.
-# Regenerates automatically whenever models or the compiler change; the file
-# set itself is pinned in generated.bzl (re-list when models change).
+# Regenerates automatically whenever models or the compiler change; outputs are
+# canonical TreeArtifacts (no pinned file list).
 #
 # NOTE (version skew, deliberate): test/sc-stub/build.sbt pins Scala 2.13.16,
 # scalatest 3.2.19 and circe 0.14.13, but this build reuses the single 2.13.18
@@ -25,26 +24,20 @@ baboon_codegen(
     name = "gen_sc_lib",
     compiler_jar = "//baboon-compiler:baboon-bin_deploy.jar",
     extra_args = _SC_CODEGEN_FLAGS,
-    fixture_output = "gen/fixture",
     lang = ":scala",
     model_dir = "baboon-compiler/src/test/resources/baboon",
     models = "//baboon-compiler:codegen_models",
-    outs = SC_GENERATED_LIB,
-    output = "gen/main",
-    test_output = "gen/test",
+    output_dir = "gen_lib",
 )
 
 baboon_codegen(
     name = "gen_sc_test",
     compiler_jar = "//baboon-compiler:baboon-bin_deploy.jar",
     extra_args = _SC_CODEGEN_FLAGS,
-    fixture_output = "gen/fixture",
     lang = ":scala",
     model_dir = "baboon-compiler/src/test/resources/baboon",
     models = "//baboon-compiler:codegen_models",
-    outs = SC_GENERATED_TEST,
-    output = "gen/main",
-    test_output = "gen/test",
+    output_dir = "gen_test",
 )
 
 SC_DEPS = [

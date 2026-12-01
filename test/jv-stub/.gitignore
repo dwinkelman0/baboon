@@ -1,2 +1,7 @@
 target/
-generated*
+generated/
+genjava-main/
+genjava-test/
+genjava-fixture/
+gen_lib/
+gen_test/

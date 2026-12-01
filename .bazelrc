@@ -10,3 +10,5 @@ build --enable_platform_specific_config
 
 # Scala strictness mirrors build.sbt -Wconf promotion of match-analysis to error.
 build --incompatible_strict_action_env
+
+common --check_direct_dependencies=off

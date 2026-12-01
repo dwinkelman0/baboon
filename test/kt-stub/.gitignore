@@ -1,3 +1,8 @@
 .gradle/
 build/
-generated*
+generated/
+genkt-main/
+genkt-test/
+genkt-fixture/
+gen_lib/
+gen_test/

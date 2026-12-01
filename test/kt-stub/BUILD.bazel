@@ -1,13 +1,12 @@
 load("@rules_kotlin//kotlin:jvm.bzl", "kt_jvm_library")
 load("@rules_java//java:defs.bzl", "java_library", "java_test")
 load("//tools/bazel:baboon.bzl", "baboon_codegen")
-load(":generated.bzl", "KT_GENERATED_LIB", "KT_GENERATED_TEST")
 
 package(default_visibility = ["//visibility:public"])
 
 # Baboon Kotlin codegen over the shared .baboon test corpus (regular lane;
 # mirrors mdl test-gen-kotlin-regular). Regenerates automatically when models
-# or the compiler change; the file set is pinned in generated.bzl.
+# or the compiler change; outputs are canonical TreeArtifacts (no pinned file list).
 baboon_codegen(
     name = "gen_kt_lib",
     compiler_jar = "//baboon-compiler:baboon-bin_deploy.jar",
@@ -17,13 +16,10 @@ baboon_codegen(
         "--generate-ueba-codecs-by-default=true",
         "--generate-json-codecs-by-default=true",
     ],
-    fixture_output = "genkt-fixture",
     lang = ":kotlin",
     model_dir = "baboon-compiler/src/test/resources/baboon",
     models = "//baboon-compiler:codegen_models",
-    outs = KT_GENERATED_LIB,
-    output = "genkt-main",
-    test_output = "genkt-test",
+    output_dir = "gen_lib",
 )
 
 baboon_codegen(
@@ -35,13 +31,10 @@ baboon_codegen(
         "--generate-ueba-codecs-by-default=true",
         "--generate-json-codecs-by-default=true",
     ],
-    fixture_output = "genkt-fixture",
     lang = ":kotlin",
     model_dir = "baboon-compiler/src/test/resources/baboon",
     models = "//baboon-compiler:codegen_models",
-    outs = KT_GENERATED_TEST,
-    output = "genkt-main",
-    test_output = "genkt-test",
+    output_dir = "gen_test",
 )
 
 KT_DEPS = [
