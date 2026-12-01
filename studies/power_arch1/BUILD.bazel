@@ -25,6 +25,17 @@ filegroup(
     srcs = glob(["models/**"]) + ["golden_expected.json"],
 )
 
+# `.bbin` input files (plus loader data) read directly by the compiler unit
+# tests (BbinSyntaxParserTest / BbinImportResolverTest resolve them via
+# $TEST_SRCDIR/$TEST_WORKSPACE with an sbt-compatible cwd-walk fallback).
+filegroup(
+    name = "bbin_data",
+    srcs = glob(["*.bbin"]) + [
+        "leak.csv",
+        "mem.json",
+    ],
+)
+
 # Codegen for the .baboon models via the shared baboon_file macro.
 baboon_file(
     name = "soc",

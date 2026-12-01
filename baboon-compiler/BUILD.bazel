@@ -130,7 +130,10 @@ scala_test(
     # resolve fixture directories through the runfiles tree
     # ($TEST_SRCDIR/_main/baboon-compiler/src/test/resources/baboon), which
     # only exists when the filegroup rides along as data.
-    data = [":codegen_models", ":compile_sources"],
+    # bbin_data covers studies/power_arch1/*.bbin (+ loader csv/json), read
+    # directly by BbinSyntaxParserTest / BbinImportResolverTest via
+    # $TEST_SRCDIR/$TEST_WORKSPACE with an sbt-compatible cwd-walk fallback.
+    data = [":codegen_models", ":compile_sources", "//studies/power_arch1:bbin_data"],
     plugins = ["@maven//:org_typelevel_kind_projector_2_13_18"],
     resources = glob(["src/test/resources/**"]),
     scalacopts = SCALAC_OPTS,

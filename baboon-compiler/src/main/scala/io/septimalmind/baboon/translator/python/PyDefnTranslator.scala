@@ -641,10 +641,6 @@ object PyDefnTranslator {
             case other =>
               sys.error(s"BUG: DefaultLiteralSupport.literal returned None for non-fn default $other")
           }
-        // Unreachable until Fn is lowered for this backend (typer gates reject
-        // FieldDefault.Fn before backends run); kept exhaustive per P1.
-        case FieldDefault.Fn(_) =>
-          sys.error("FieldDefault.Fn defaults are not yet lowered for the python backend")
       }
     }
 

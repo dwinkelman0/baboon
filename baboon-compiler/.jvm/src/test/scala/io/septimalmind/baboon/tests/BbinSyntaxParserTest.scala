@@ -84,12 +84,23 @@ final class BbinSyntaxParserTest extends AnyWordSpec {
   }
 
   private def repoRoot(): File = {
-    var dir = new File(sys.props("user.dir")).getAbsoluteFile
-    while (dir != null && !new File(dir, "studies/power_arch1/golden.bbin").isFile) {
-      dir = dir.getParentFile
+    // Under Bazel the studies ride along as `data`; resolve via
+    // $TEST_SRCDIR/$TEST_WORKSPACE first. Under sbt TEST_SRCDIR is unset,
+    // so fall back to the cwd walk.
+    val runfiles = for {
+      srcdir <- sys.env.get("TEST_SRCDIR")
+      ws     <- sys.env.get("TEST_WORKSPACE")
+      root    = new File(new File(srcdir), ws)
+      if new File(root, "studies/power_arch1/golden.bbin").isFile
+    } yield root
+    runfiles.getOrElse {
+      var dir = new File(sys.props("user.dir")).getAbsoluteFile
+      while (dir != null && !new File(dir, "studies/power_arch1/golden.bbin").isFile) {
+        dir = dir.getParentFile
+      }
+      assert(dir != null, "could not locate repo root holding studies/power_arch1/golden.bbin")
+      dir
     }
-    assert(dir != null, "could not locate repo root holding studies/power_arch1/golden.bbin")
-    dir
   }
 
   private def parseExampleFile(name: String): RawBbin = {
