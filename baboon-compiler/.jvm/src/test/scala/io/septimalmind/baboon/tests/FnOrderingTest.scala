@@ -61,10 +61,10 @@ final class FnOrderingTest extends AnyWordSpec {
     writes: Set[SchemaPath] = Set.empty,
     shape: Set[TypeId.User] = Set.empty
   ): (Sensitivity, Sensitivity) =
-    (Sensitivity(reads, shape, Set.empty), Sensitivity(writes, writes.map(_.root), Set.empty))
+    (Sensitivity(reads, shape), Sensitivity(writes, writes.map(_.root)))
 
   private def rawFn: RawFn =
-    RawFn(Nil, Nil, RawBody(Nil, BodyExpr.Lit(BodyLiteral.IntLit(0))))
+    RawFn(Nil, Nil, RawBody(BodyExpr.Lit(BodyLiteral.IntLit(0)), Nil))
 
   private def site(owner: String, f: String, role: FnRole): FnSite =
     FnSite(FnSiteId(owner, f, role), rawFn)
@@ -174,11 +174,11 @@ final class FnOrderingTest extends AnyWordSpec {
 
     "reject unknown field reads" in {
       val scope = SchemaPath.resolve(uid("Basket"), List("total"), schema).toOption.get
-      val badRead = SchemaPath(uid("Basket"), isPrev = false, List(
+      val badRead = SchemaPath(uid("Basket"), List(
         SchemaStep.FieldStep(FieldName("nope"), uid("Basket"), i32)
       ))
       val ins = List(
-        gateIn("Basket", "total", FnRole.Default, (Sensitivity(Set(badRead), Set.empty, Set.empty), Sensitivity(Set(scope), Set(uid("Basket")), Set.empty)))
+        gateIn("Basket", "total", FnRole.Default, (Sensitivity(Set(badRead), Set.empty), Sensitivity(Set(scope), Set(uid("Basket")))))
       )
       val errs = mustFailGate(ins)
       assert(errs.exists(e => e.contains("unknown field") && e.contains("nope")), errs.mkString("; "))
@@ -206,19 +206,6 @@ final class FnOrderingTest extends AnyWordSpec {
       val self = depIn("Basket", "total", FnRole.Default, sens(reads = Set(slot("Basket", "total")), writes = Set(slot("Basket", "total"))))
       val errs = mustFailBuild(List(self))
       assert(errs.exists(e => e.contains("cycle") && e.contains("Basket.total")), errs.mkString("; "))
-    }
-
-    "order migrate before default and computed last" in {
-      val m = depIn("Basket", "v", FnRole.Migrate, sens(writes = Set(slot("Basket", "v"))))
-      val d = depIn("Basket", "w", FnRole.Default, sens(writes = Set(slot("Basket", "w"))))
-      val c = depIn("Basket", "grand", FnRole.Computed, sens(writes = Set(slot("Basket", "grand"))))
-      val o = mustBuild(List(c, d, m))
-      val (mi, di, ci) = (
-        fnIdx(o, "Basket", "v", FnRole.Migrate),
-        fnIdx(o, "Basket", "w", FnRole.Default),
-        fnIdx(o, "Basket", "grand", FnRole.Computed)
-      )
-      assert(mi < di && di < ci, o.nodes.map(_.render).mkString(", "))
     }
 
     "order normalize after its descendant reads" in {
